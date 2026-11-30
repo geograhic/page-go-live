@@ -76,7 +76,7 @@
         <div class="upload-zone" id="upload-zone">
           <div class="upload-icon">📁</div>
           <p class="upload-text">拖拽矢量文件到此处<br>或点击选择</p>
-          <p class="upload-hint">推荐选择包含 .shp 的文件夹<br>自动识别 .shp/.shx/.dbf/.prj 全部组件<br>也可直接拖入 .kml 在地图上叠加预览</p>
+          <p class="upload-hint">支持一次选择多套 SHP：按同名主文件自动分组<br>每套独立转换，ZIP 内按原名分目录<br>也可直接拖入 .kml 在地图上叠加预览</p>
           <input type="file" id="file-input" multiple accept=".shp,.shx,.dbf,.prj,.cpg,.zip,.kml" hidden>
           <input type="file" id="folder-input" webkitdirectory directory multiple hidden>
         </div>
@@ -414,7 +414,7 @@
 <script src="lib/proj4.js"></script>
 <script src="lib/jszip.min.js"></script>
 <script src="baidu-crs.js?v=20261128"></script>
-<script src="app.js?v=20261128"></script>
+<script src="app.js?v=20261130"></script>
 <script>
 /* 移动端「操作 / 地图」视图切换（自包含，不依赖 app.js 内部变量） */
 (function () {
