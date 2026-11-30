@@ -93,6 +93,7 @@ const state = {
   currentFontPath: null, // track which font is loaded
   prjWkt: null,          // .prj file content
   detectedCrs: null,     // auto-detected EPSG code
+  datasets: [],          // 批量解析后的数据集 [{ name, geojson, fields, detectedCrs, ... }]
   map: null,
   tileLayer: null,
   currentTile: null,
@@ -302,31 +303,31 @@ function detectCrsFromCoords(coords) {
 
 // ============ SHP PARSING ============
 
-async function parseShpFiles(files) {
-  updateStatus('解析矢量文件...');
-
-  const fileMap = {};
+function groupShpFiles(files) {
+  const groups = new Map();
   for (const f of files) {
     const ext = f.name.split('.').pop().toLowerCase();
-    fileMap[ext] = f;
+    const name = f.name.replace(/\.[^.]+$/, '') || 'unnamed';
+    if (!groups.has(name)) groups.set(name, { name, files: {} });
+    groups.get(name).files[ext] = f;
   }
+  return Array.from(groups.values()).filter(g => g.files.shp || g.files.zip);
+}
 
-  // Check for missing companion files
+async function parseOneDataset(group) {
+  const files = group.files;
   const missingFiles = [];
-  if (!fileMap.dbf && !fileMap.zip) {
-    missingFiles.push('.dbf（属性表）');
-  }
-  if (!fileMap.prj && !fileMap.zip) {
-    missingFiles.push('.prj（坐标系定义）');
+  if (!files.zip) {
+    if (!files.dbf) missingFiles.push('.dbf（属性表）');
+    if (!files.prj) missingFiles.push('.prj（坐标系定义）');
   }
 
   let shpBuf, dbfBuf, cpgText, prjWkt;
 
-  if (fileMap.zip) {
+  if (files.zip) {
     // 手动解压 zip：shp(buf) 会读取 zip 内 .prj 并自动反投影坐标，
     // 与本工具后续 proj4 转换叠加会产生"双重转换"导致严重位置偏移。
-    // 改为解压后只取原始几何，坐标转换统一交由 transformCoordinates 处理。
-    const zipAb = await fileMap.zip.arrayBuffer();
+    const zipAb = await files.zip.arrayBuffer();
     const zip = await JSZip.loadAsync(zipAb);
     let shpE = null, dbfE = null, prjE = null, cpgE = null;
     Object.values(zip.files).forEach(e => {
@@ -342,85 +343,114 @@ async function parseShpFiles(files) {
     if (dbfE) dbfBuf = await dbfE.async('arraybuffer');
     if (prjE) prjWkt = await prjE.async('text');
     if (cpgE) cpgText = await cpgE.async('text');
-  } else if (fileMap.shp) {
-    shpBuf = await fileMap.shp.arrayBuffer();
-    if (fileMap.dbf) dbfBuf = await fileMap.dbf.arrayBuffer();
-    if (fileMap.prj) prjWkt = await fileMap.prj.text();
-    if (fileMap.cpg) cpgText = await fileMap.cpg.text();
   } else {
-    throw new Error('未找到 .shp 或 .zip 文件');
+    shpBuf = await files.shp.arrayBuffer();
+    if (files.dbf) dbfBuf = await files.dbf.arrayBuffer();
+    if (files.prj) prjWkt = await files.prj.text();
+    if (files.cpg) cpgText = await files.cpg.text();
   }
 
   // 读取 .prj 仅用于检测源坐标系。切勿将 prjWkt 传给 shp.parseShp ——
   // shp.js 内部会据此自动反投影，与 transformCoordinates 的 proj4 转换叠加会双重转换。
-  if (prjWkt) {
-    state.prjWkt = prjWkt;
-    state.detectedCrs = detectCrsFromWkt(prjWkt);
-    if (state.detectedCrs) {
-      const sel = document.getElementById('src-crs');
-      sel.value = String(state.detectedCrs);
-      updateCoordHelp();
-    }
-  } else {
-    state.prjWkt = null;
-  }
+  let detectedCrs = prjWkt ? detectCrsFromWkt(prjWkt) : null;
 
   // 解析几何（保持原始坐标，投影转换由 transformCoordinates 统一处理）
   const geoms = shp.parseShp(shpBuf);
-
   let geojson;
   if (dbfBuf) {
     const props = shp.parseDbf(dbfBuf, cpgText);
     geojson = shp.combine([geoms, props]);
   } else {
-    const features = geoms.map(geom => ({ type: 'Feature', geometry: geom, properties: {} }));
-    geojson = { type: 'FeatureCollection', features };
+    geojson = {
+      type: 'FeatureCollection',
+      features: geoms.map(geom => ({ type: 'Feature', geometry: geom, properties: {} })),
+    };
   }
+  if (!geojson || !geojson.features) throw new Error('解析失败：无要素数据');
 
-  if (!geojson || !geojson.features) {
-    throw new Error('解析失败：无要素数据');
-  }
-
-  state.geojson = geojson;
-
-  // Detect geometry type
-  const firstGeom = geojson.features[0]?.geometry;
-  if (firstGeom) {
-    state.geomType = firstGeom.type;
-  }
-
-  // Extract fields from first feature
-  if (geojson.features[0]?.properties) {
-    state.fields = Object.keys(geojson.features[0].properties);
-  }
-
-  // If no .prj, try to infer CRS from coordinates
-  if (!state.detectedCrs) {
+  // 无 .prj 或无法识别时，用坐标范围兜底推断
+  if (!detectedCrs) {
     const allCoords = [];
-    for (const feat of geojson.features) {
-      allCoords.push(...extractAllCoords(feat.geometry));
-    }
-    state.detectedCrs = detectCrsFromCoords(allCoords);
-    if (state.detectedCrs) {
-      const sel = document.getElementById('src-crs');
-      sel.value = String(state.detectedCrs);
-      updateCoordHelp();
-      updateStatus(`已自动推断坐标系 EPSG:${state.detectedCrs}，请确认`, 'warn');
-    }
+    for (const feat of geojson.features) allCoords.push(...extractAllCoords(feat.geometry));
+    detectedCrs = detectCrsFromCoords(allCoords);
   }
 
-  displayShpInfo(missingFiles);
+  return {
+    name: group.name,
+    geojson,
+    geomType: geojson.features[0]?.geometry?.type || null,
+    fields: geojson.features[0]?.properties ? Object.keys(geojson.features[0].properties) : [],
+    detectedCrs,
+    prjWkt: prjWkt || null,
+    missingFiles,
+  };
+}
+
+async function parseShpFiles(files) {
+  updateStatus('解析矢量文件...');
+
+  const groups = groupShpFiles(files);
+  if (groups.length === 0) throw new Error('未找到 .shp 或 .zip 文件');
+
+  const datasets = [];
+  const failures = [];
+  for (const group of groups) {
+    try {
+      datasets.push(await parseOneDataset(group));
+    } catch (e) {
+      failures.push(`${group.name}：${e.message}`);
+    }
+  }
+  if (datasets.length === 0) throw new Error(failures.join('；') || '解析失败');
+
+  state.datasets = datasets;
+  const first = datasets[0];
+  state.geojson = first.geojson;
+  state.geomType = first.geomType;
+  state.fields = first.fields;
+  state.detectedCrs = first.detectedCrs;
+  state.prjWkt = first.prjWkt;
+
+  if (first.detectedCrs) {
+    document.getElementById('src-crs').value = String(first.detectedCrs);
+    updateCoordHelp();
+  }
+
+  if (datasets.length > 1) {
+    displayBatchInfo(datasets, failures);
+  } else {
+    displayShpInfo(first.missingFiles);
+  }
   populateFieldSelectors();
   showSections();
   updateAnnoHelp();
 
-  // Load map preview
+  // 地图预览沿用原有行为：只显示第一套数据
   if (state.settings.showMap) {
     renderMapData();
     if (state.settings.autoFit) fitBounds();
   }
 
-  updateStatus(`已加载 ${geojson.features.length} 个要素（${state.geomType || '未知类型'}）`);
+  const total = datasets.reduce((s, d) => s + d.geojson.features.length, 0);
+  if (failures.length) {
+    updateStatus(`已加载 ${datasets.length} 套（${total} 要素），失败 ${failures.length} 套：${failures.join('；')}`, 'warn');
+  } else {
+    updateStatus(`已加载 ${datasets.length} 套数据（${total} 要素），地图预览显示第一套`);
+  }
+}
+
+function displayBatchInfo(datasets, failures) {
+  const el = document.getElementById('shp-info');
+  el.style.display = 'block';
+  const rows = datasets.map(d => `
+    <div class="info-row">
+      <span class="info-label">${escapeXml(d.name)}</span>
+      <span class="info-value">${d.geojson.features.length} 要素 · ${escapeXml(d.geomType || '未知')} · ${d.detectedCrs ? `EPSG:${d.detectedCrs}` : '坐标系未识别'}${d.missingFiles.length ? ' · 缺 ' + escapeXml(d.missingFiles.join('、')) : ''}</span>
+    </div>`).join('');
+  const failRows = failures.map(f => `<div class="info-row"><span class="info-label" style="color:#ff6b6b;">失败</span><span class="info-value">${escapeXml(f)}</span></div>`).join('');
+  el.innerHTML = `<div class="info-row"><span class="info-label">批量数据集</span><span class="info-value">${datasets.length} 套</span></div>
+    <div class="info-row"><span class="info-label">地图预览</span><span class="info-value">仅第一套</span></div>
+    ${rows}${failRows}`;
 }
 
 function detectCrsFromWkt(wkt) {
@@ -942,20 +972,27 @@ function polygonToKml(geometry, styleId) {
   return parts.join('\n');
 }
 
-function generateKML(mode) {
-  const features = state.geojson.features;
-  const srcCrs = document.getElementById('src-crs').value;
+function generateKML(mode, opts = {}) {
+  const dataset = opts.dataset || {
+    geojson: state.geojson,
+    geomType: state.geomType,
+    fields: state.fields,
+    detectedCrs: state.detectedCrs,
+    name: document.getElementById('export-prefix').value || 'output',
+  };
+  const features = dataset.geojson.features;
+  const srcCrs = opts.srcCrs || document.getElementById('src-crs').value;
   const dstCrs = document.getElementById('dst-crs').value;
   const annoEnabled = document.getElementById('anno-enabled').checked;
   const annoField = document.getElementById('anno-field').value;
   const glyphScale = parseInt(document.getElementById('glyph-scale').value) / 100;
   const glyphWidth = parseInt(document.getElementById('glyph-width').value) / 100;
   const glyphPosition = document.querySelector('input[name="anno-position"]:checked')?.value || 'center';
-  const prefix = document.getElementById('export-prefix').value || 'output';
+  const prefix = opts.prefix || document.getElementById('export-prefix').value || 'output';
   const splitField = document.getElementById('split-field').value;
 
   const styles = buildKmlStyles();
-  const isLine = state.geomType?.includes('LineString');
+  const isLine = dataset.geomType?.includes('LineString');
   const glyphStyleId = isLine ? 'glyph-line' : 'glyph';
 
   // Transform all features
@@ -1478,6 +1515,26 @@ async function downloadResults(results) {
   }
 }
 
+function validateDatasetForBatch(ds, mode) {
+  const annoEnabled = document.getElementById('anno-enabled').checked;
+  const annoField = document.getElementById('anno-field').value;
+  if (annoEnabled && !ds.fields.includes(annoField)) {
+    return `缺少标注字段「${annoField}」`;
+  }
+  if ((mode === 'split' || mode === 'merged-split') && !ds.fields.includes(document.getElementById('split-field').value)) {
+    return `缺少分割字段「${document.getElementById('split-field').value}」`;
+  }
+  return null;
+}
+
+async function downloadBatchResults(results) {
+  const zip = new JSZip();
+  for (const r of results) zip.file(r.path, r.content);
+  const blob = await zip.generateAsync({ type: 'blob' });
+  const prefix = document.getElementById('export-prefix').value || 'output';
+  triggerDownload(blob, `${prefix}.zip`);
+}
+
 function triggerDownload(blob, filename) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -1703,10 +1760,33 @@ function setupEventHandlers() {
       }
 
       const mode = document.getElementById('export-mode').value;
-      const results = generateKML(mode);
-      await downloadResults(results);
 
-      updateStatus(`✓ 已生成 ${results.length} 个文件`, 'success');
+      if (state.datasets.length > 1) {
+        const results = [];
+        const skipped = [];
+        for (const ds of state.datasets) {
+          const reason = validateDatasetForBatch(ds, mode);
+          if (reason) {
+            skipped.push(`${ds.name}：${reason}`);
+            continue;
+          }
+          const srcCrs = ds.detectedCrs ? String(ds.detectedCrs) : document.getElementById('src-crs').value;
+          const dsResults = generateKML(mode, { dataset: ds, srcCrs, prefix: ds.name });
+          for (const r of dsResults) {
+            results.push({ path: `${ds.name}/${r.filename}`, content: r.content });
+          }
+        }
+        if (results.length === 0) {
+          throw new Error(`所有数据集都被跳过：${skipped.join('；')}`);
+        }
+        await downloadBatchResults(results);
+        const skippedMsg = skipped.length ? `，跳过 ${skipped.length} 套（${skipped.join('；')}）` : '';
+        updateStatus(`✓ 已批量转换 ${state.datasets.length - skipped.length} 套，生成 ${results.length} 个 KML${skippedMsg}`, 'success');
+      } else {
+        const results = generateKML(mode);
+        await downloadResults(results);
+        updateStatus(`✓ 已生成 ${results.length} 个文件`, 'success');
+      }
 
       // Re-render map with transformed data
       if (state.settings.showMap) renderMapData();
